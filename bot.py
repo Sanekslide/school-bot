@@ -39,6 +39,11 @@ TELEGRAM_TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID")
 
+# Настройки защиты API (можно менять в переменных окружения BotHost без правки кода)
+DAILY_TEXT_LIMIT = int(os.getenv("DAILY_TEXT_LIMIT", "30"))   # Запросов к ИИ в день на юзера
+DAILY_IMG_LIMIT = int(os.getenv("DAILY_IMG_LIMIT", "3"))      # Генераций картинок в день на юзера
+COOLDOWN_SECONDS = float(os.getenv("COOLDOWN_SECONDS", "4"))  # Минимальная пауза между запросами (сек)
+
 # Часовой пояс (по умолчанию UTC+8)
 TZ_OFFSET = int(os.getenv("TZ_OFFSET", "8"))
 LOCAL_TZ = timezone(timedelta(hours=TZ_OFFSET))
@@ -51,6 +56,7 @@ USERS_FILE = os.path.join(DATA_DIR, "users.json")
 NOTES_FILE = os.path.join(DATA_DIR, "notes.json")
 REMINDERS_FILE = os.path.join(DATA_DIR, "reminders.json")
 STATS_FILE = os.path.join(DATA_DIR, "stats.json")
+LIMITS_FILE = os.path.join(DATA_DIR, "limits.json")
 VERSION_FILE = os.path.join(DATA_DIR, "last_version.txt")
 
 # --- БЛОК ОБНОВЛЕНИЙ ---
@@ -60,8 +66,8 @@ CHANGELOG = (
     "• <b>📸 Альбомы фото:</b> можно скидывать сразу несколько страниц задачи одним сообщением.\n"
     "• <b>📄 Генератор PDF-шпаргалок:</b> кнопка «В PDF» под ответом создаёт готовый файл для печати.\n"
     "• <b>✍️ Проверка сочинений:</b> новый режим с разбором орфографии, пунктуации и примерной оценкой.\n"
-    "• <b>🏆 Ударный режим и прогресс:</b> отслеживай серию дней подряд и статистику решённых задач.\n"
-    "• <b>💬 Поддержка групповых чатов:</b> добавляй бота в беседу класса (отвечает по @упоминанию или /ask)."
+    "• <b>🏆 Ударный режим и прогресс:</b> отслеживай серию дней подряд, статистику и лимиты на сегодня.\n"
+    "• <b>🛡 Защита от спама:</b> добавлен антифлуд и справедливые дневные лимиты для стабильной работы бота."
 )
 # -----------------------
 
@@ -81,6 +87,10 @@ user_flashcards = {}
 user_exam_state = {}
 user_input_state = {}
 media_group_buffer = {}     # media_group_id -> {"messages": [...]}
+
+# Антиспам-трекеры в памяти
+user_last_request_ts = {}   # user_id -> timestamp последнего API-запроса
+user_active_lock = set()    # user_id пользователей, для которых прямо сейчас идёт генерация
 
 MODES = {
     "detailed": {
@@ -183,7 +193,7 @@ main_keyboard = ReplyKeyboardMarkup(
 )
 
 
-# --- РАБОТА С JSON-БАЗАМИ И СТАТИСТИКОЙ ---
+# --- РАБОТА С JSON-БАЗАМИ, ЛИМИТАМИ И СТАТИСТИКОЙ ---
 
 
 def read_json(path: str, default):
@@ -209,6 +219,74 @@ def register_user(user_id: int):
     if user_id not in users:
         users.add(user_id)
         write_json(USERS_FILE, list(users))
+
+
+def is_admin(user_id: int) -> bool:
+    return bool(ADMIN_ID and str(user_id) == str(ADMIN_ID))
+
+
+def get_today_str() -> str:
+    return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+
+
+def get_user_daily_usage(user_id: int) -> dict:
+    """Возвращает текущее использование лимитов пользователя за сегодня."""
+    all_limits = read_json(LIMITS_FILE, {})
+    uid = str(user_id)
+    today = get_today_str()
+    record = all_limits.get(uid)
+    if not record or record.get("date") != today:
+        return {"date": today, "text": 0, "img": 0}
+    return record
+
+
+def check_and_consume_quota(user_id: int, quota_type: str = "text") -> tuple[bool, str]:
+    """
+    Проверяет антиспам-паузу, параллельную блокировку и дневной лимит.
+    Для ADMIN_ID всегда возвращает (True, "").
+    """
+    if is_admin(user_id):
+        return True, ""
+
+    if user_id in user_active_lock:
+        return False, "⏳ <b>Подожди немного!</b> Я ещё готовлю ответ на твой предыдущий запрос."
+
+    now_mono = time.monotonic()
+    last_ts = user_last_request_ts.get(user_id, 0.0)
+    elapsed = now_mono - last_ts
+    if elapsed < COOLDOWN_SECONDS:
+        wait_sec = max(1, int(round(COOLDOWN_SECONDS - elapsed)))
+        return False, f"🛡 <b>Слишком быстро!</b> Подожди <b>{wait_sec} сек.</b> перед следующим запросом."
+
+    all_limits = read_json(LIMITS_FILE, {})
+    uid = str(user_id)
+    today = get_today_str()
+    record = all_limits.get(uid)
+
+    if not record or record.get("date") != today:
+        record = {"date": today, "text": 0, "img": 0}
+
+    if quota_type == "img":
+        if record["img"] >= DAILY_IMG_LIMIT:
+            return (
+                False,
+                f"🎨 <b>Дневной лимит генерации фото исчерпан ({DAILY_IMG_LIMIT}/{DAILY_IMG_LIMIT}).</b>\n"
+                "<i>Лимит обновится завтра в 00:00.</i>",
+            )
+        record["img"] += 1
+    else:
+        if record["text"] >= DAILY_TEXT_LIMIT:
+            return (
+                False,
+                f"🛡 <b>Дневной лимит запросов к репетитору исчерпан ({DAILY_TEXT_LIMIT}/{DAILY_TEXT_LIMIT}).</b>\n"
+                "<i>Лимит обновится завтра в 00:00.</i>",
+            )
+        record["text"] += 1
+
+    all_limits[uid] = record
+    write_json(LIMITS_FILE, all_limits)
+    user_last_request_ts[user_id] = now_mono
+    return True, ""
 
 
 def update_user_stats(user_id: int, field: str = "questions", inc: int = 1):
@@ -243,12 +321,7 @@ def update_user_stats(user_id: int, field: str = "questions", inc: int = 1):
     write_json(STATS_FILE, all_stats)
 
 
-def is_admin(user_id: int) -> bool:
-    return bool(ADMIN_ID and str(user_id) == str(ADMIN_ID))
-
-
 def should_respond_in_group(message: Message) -> bool:
-    """Проверяет, обращаются ли к боту в групповом чате."""
     if message.chat.type == ChatType.PRIVATE:
         return True
 
@@ -342,7 +415,10 @@ def get_admin_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📢 Сделать рассылку", callback_data="adm:broadcast"),
                 InlineKeyboardButton(text="💾 Скачать бэкап", callback_data="adm:backup"),
             ],
-            [InlineKeyboardButton(text="🔄 Обновить статистику", callback_data="adm:refresh")],
+            [
+                InlineKeyboardButton(text="🧹 Сбросить лимиты сегодня", callback_data="adm:reset_limits"),
+                InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:refresh"),
+            ],
         ]
     )
 
@@ -377,7 +453,9 @@ async def keep_typing(chat_id: int, stop_event: asyncio.Event, action=ChatAction
             continue
 
 
-async def generate_with_typing(chat_id: int, chat, content):
+async def generate_with_typing(chat_id: int, user_id: int, chat, content):
+    """Выполняет запрос к Gemini с индикатором 'печатает...' и блокировкой параллельного спама."""
+    user_active_lock.add(user_id)
     stop_event = asyncio.Event()
     typing_task = asyncio.create_task(keep_typing(chat_id, stop_event))
     try:
@@ -386,16 +464,22 @@ async def generate_with_typing(chat_id: int, chat, content):
     finally:
         stop_event.set()
         await typing_task
+        user_active_lock.discard(user_id)
 
 
 async def generate_and_send_image(chat_id: int, user_id: int, prompt_ru: str):
-    """Переводит описание на английский для лучшего качества и генерирует изображение через Imagen 3."""
+    """Генерирует изображение через Imagen 3 с защитой от спама."""
+    allowed, reason = check_and_consume_quota(user_id, "img")
+    if not allowed:
+        await bot.send_message(chat_id, reason)
+        return
+
+    user_active_lock.add(user_id)
     stop_event = asyncio.Event()
     photo_task = asyncio.create_task(
         keep_typing(chat_id, stop_event, action=ChatAction.UPLOAD_PHOTO)
     )
     try:
-        # Переводим/адаптируем промпт на английский, чтобы Imagen 3 максимально точно понял запрос
         translate_resp = await asyncio.to_thread(
             client.models.generate_content,
             model="gemini-3.5-flash-lite",
@@ -444,6 +528,7 @@ async def generate_and_send_image(chat_id: int, user_id: int, prompt_ru: str):
     finally:
         stop_event.set()
         await photo_task
+        user_active_lock.discard(user_id)
 
 
 async def send_formatted_answer(
@@ -493,7 +578,6 @@ async def send_formatted_answer(
 
 
 def generate_pdf_bytes(plain_text: str) -> bytes:
-    """Создаёт аккуратный PDF-документ с поддержкой кириллицы."""
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
@@ -668,20 +752,31 @@ def build_admin_dashboard_text() -> str:
     users = read_json(USERS_FILE, [])
     stats = read_json(STATS_FILE, {})
     notes = read_json(NOTES_FILE, {})
-    today_str = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+    limits = read_json(LIMITS_FILE, {})
+    today_str = get_today_str()
 
     active_today = sum(1 for v in stats.values() if v.get("last_active") == today_str)
     total_questions = sum(v.get("questions", 0) for v in stats.values())
     total_images = sum(v.get("images", 0) for v in stats.values())
     total_notes = sum(len(v) for v in notes.values())
 
+    today_text_calls = sum(
+        v.get("text", 0) for v in limits.values() if v.get("date") == today_str
+    )
+    today_img_calls = sum(
+        v.get("img", 0) for v in limits.values() if v.get("date") == today_str
+    )
+
     return (
         f"🛡 <b>Панель администратора</b> <i>(v{BOT_VERSION})</i>\n\n"
         f"• 👥 Всего пользователей: <b>{len(users)}</b>\n"
         f"• 🔥 Активных сегодня: <b>{active_today}</b>\n"
-        f"• 💬 Решено задач: <b>{total_questions}</b>\n"
-        f"• 🎨 Сгенерировано фото: <b>{total_images}</b>\n"
-        f"• 📌 Записей в блокнотах: <b>{total_notes}</b>"
+        f"• 💬 Всего решено задач: <b>{total_questions}</b>\n"
+        f"• 🎨 Всего создано фото: <b>{total_images}</b>\n"
+        f"• 📌 Записей в блокнотах: <b>{total_notes}</b>\n\n"
+        f"<b>Расход API за сегодня (без админа):</b>\n"
+        f"• Запросов к ИИ: <b>{today_text_calls}</b> (лимит {DAILY_TEXT_LIMIT}/юзер)\n"
+        f"• Генераций фото: <b>{today_img_calls}</b> (лимит {DAILY_IMG_LIMIT}/юзер)"
     )
 
 
@@ -709,6 +804,15 @@ async def handle_admin_callbacks(callback: CallbackQuery):
         await callback.answer("Статистика обновлена")
         return
 
+    if action == "reset_limits":
+        write_json(LIMITS_FILE, {})
+        with suppress(Exception):
+            await callback.message.edit_text(
+                build_admin_dashboard_text(), reply_markup=get_admin_keyboard()
+            )
+        await callback.answer("🧹 Дневные лимиты всех пользователей обнулены!", show_alert=True)
+        return
+
     if action == "broadcast":
         user_input_state[callback.from_user.id] = "awaiting_broadcast"
         await callback.message.answer(
@@ -723,7 +827,7 @@ async def handle_admin_callbacks(callback: CallbackQuery):
         await callback.answer("Собираю архив...")
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for fname in ("users.json", "notes.json", "reminders.json", "stats.json"):
+            for fname in ("users.json", "notes.json", "reminders.json", "stats.json", "limits.json"):
                 fpath = os.path.join(DATA_DIR, fname)
                 if os.path.exists(fpath):
                     zf.write(fpath, arcname=fname)
@@ -816,10 +920,18 @@ async def open_image_generator(message: Message):
     user_id = message.from_user.id
     register_user(user_id)
     user_input_state[user_id] = "awaiting_image_prompt"
+
+    limit_hint = (
+        "<i>У тебя безлимит администратора.</i>"
+        if is_admin(user_id)
+        else f"<i>Осталось генераций сегодня: <b>{max(0, DAILY_IMG_LIMIT - get_user_daily_usage(user_id)['img'])}</b> из {DAILY_IMG_LIMIT}.</i>"
+    )
+
     await message.answer(
         "🎨 <b>Генерация изображений</b>\n\n"
         "Опиши, какую картинку, иллюстрацию или учебную схему нужно создать.\n"
-        "<i>Например: «строение клетки растения», «древний Рим на закате» или «футуристичный спорткар».</i>"
+        "<i>Например: «строение клетки растения», «древний Рим на закате» или «футуристичный спорткар».</i>\n\n"
+        f"{limit_hint}"
     )
 
 
@@ -836,6 +948,18 @@ async def show_progress(message: Message):
     streak = st.get("streak", 0)
     fire = "🔥" * min(streak, 5) if streak > 0 else "❄️"
 
+    if is_admin(user_id):
+        quota_block = "👑 <b>Статус:</b> Администратор (безлимит)"
+    else:
+        usage = get_user_daily_usage(user_id)
+        rem_text = max(0, DAILY_TEXT_LIMIT - usage["text"])
+        rem_img = max(0, DAILY_IMG_LIMIT - usage["img"])
+        quota_block = (
+            f"🛡 <b>Лимиты на сегодня:</b>\n"
+            f"• Запросов к ИИ: <b>{rem_text}</b> из {DAILY_TEXT_LIMIT}\n"
+            f"• Генераций фото: <b>{rem_img}</b> из {DAILY_IMG_LIMIT}"
+        )
+
     await message.answer(
         "🏆 <b>Твой учебный прогресс</b>\n\n"
         f"<blockquote>{fire} <b>Ударный режим:</b> {streak} дн. подряд</blockquote>\n\n"
@@ -843,7 +967,7 @@ async def show_progress(message: Message):
         f"• 📈 Заданий в тренажёре ВПР/ОГЭ: <b>{st.get('exams', 0)}</b>\n"
         f"• 🧠 Повторено карточек: <b>{st.get('cards', 0)}</b>\n"
         f"• 🎨 Создано изображений: <b>{st.get('images', 0)}</b>\n\n"
-        "<i>Заходи каждый день и решай хотя бы одну задачу, чтобы не потерять серию!</i>"
+        f"{quota_block}"
     )
 
 
@@ -881,6 +1005,12 @@ async def open_exam_trainer(message: Message):
 @dp.callback_query(F.data.startswith("exam_sub:"))
 async def start_exam_task(callback: CallbackQuery):
     user_id = callback.from_user.id
+    allowed, reason = check_and_consume_quota(user_id, "text")
+    if not allowed:
+        await callback.answer("Лимит или пауза", show_alert=False)
+        await callback.message.answer(reason)
+        return
+
     sub_key = callback.data.split(":", 1)[1]
     subject_name = EXAM_SUBJECTS.get(sub_key, "Математика")
 
@@ -894,7 +1024,7 @@ async def start_exam_task(callback: CallbackQuery):
         "Не пиши правильный ответ сейчас — дождись ответа ученика!"
     )
     chat = get_user_chat(callback.message.chat.id)
-    task_text = await generate_with_typing(callback.message.chat.id, chat, prompt)
+    task_text = await generate_with_typing(callback.message.chat.id, user_id, chat, prompt)
     await send_formatted_answer(
         callback.message.chat.id,
         f"📈 <b>Тренажёр • {subject_name}</b>\n\n{task_text}",
@@ -926,6 +1056,12 @@ async def open_flashcards_menu(message: Message):
 
 
 async def generate_flashcards(chat_id: int, user_id: int, topic_prompt: str):
+    allowed, reason = check_and_consume_quota(user_id, "text")
+    if not allowed:
+        await bot.send_message(chat_id, reason)
+        return
+
+    user_active_lock.add(user_id)
     stop_event = asyncio.Event()
     typing_task = asyncio.create_task(keep_typing(chat_id, stop_event))
     try:
@@ -953,6 +1089,7 @@ async def generate_flashcards(chat_id: int, user_id: int, topic_prompt: str):
     finally:
         stop_event.set()
         await typing_task
+        user_active_lock.discard(user_id)
 
     user_flashcards[user_id] = {"cards": cards, "index": 0}
     first = cards[0]
@@ -1125,6 +1262,11 @@ async def open_reminders_menu(message: Message):
 
 async def parse_and_save_reminder(message: Message):
     user_id = message.from_user.id
+    allowed, reason = check_and_consume_quota(user_id, "text")
+    if not allowed:
+        await message.answer(reason)
+        return
+
     now_local = datetime.now(LOCAL_TZ)
     now_str = now_local.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1272,6 +1414,12 @@ async def callback_quick_action(callback: CallbackQuery):
             await voice_task
         return
 
+    allowed, reason = check_and_consume_quota(user_id, "text")
+    if not allowed:
+        await callback.answer("Лимит или пауза", show_alert=False)
+        await bot.send_message(chat_id, reason)
+        return
+
     action_prompts = {
         "simpler": (
             "Объясни свой предыдущий ответ ещё проще — как для друга, на пальцах и с коротким примером из жизни, "
@@ -1295,7 +1443,7 @@ async def callback_quick_action(callback: CallbackQuery):
     await callback.answer("Готовлю ответ...")
     try:
         chat = get_user_chat(chat_id)
-        answer_text = await generate_with_typing(chat_id, chat, prompt_text)
+        answer_text = await generate_with_typing(chat_id, user_id, chat, prompt_text)
         await send_formatted_answer(chat_id, answer_text, with_actions=True)
     except Exception as e:
         logging.error(f"Ошибка в быстром действии {action}: {e}")
@@ -1322,6 +1470,11 @@ async def process_media_group(group_id: str):
         return
 
     register_user(user_id)
+    allowed, reason = check_and_consume_quota(user_id, "text")
+    if not allowed:
+        await first_msg.answer(reason)
+        return
+
     update_user_stats(user_id, "questions", 1)
 
     try:
@@ -1339,7 +1492,7 @@ async def process_media_group(group_id: str):
         prompt = build_prompt_with_mode(user_id, caption_text)
         chat = get_user_chat(chat_id)
 
-        answer_text = await generate_with_typing(chat_id, chat, [*images, prompt])
+        answer_text = await generate_with_typing(chat_id, user_id, chat, [*images, prompt])
         await send_formatted_answer(chat_id, answer_text)
     except Exception as e:
         logging.error(f"Ошибка при обработке альбома фото: {e}")
@@ -1369,6 +1522,11 @@ async def handle_photo(message: Message):
 
     user_id = message.from_user.id
     register_user(user_id)
+    allowed, reason = check_and_consume_quota(user_id, "text")
+    if not allowed:
+        await message.answer(reason)
+        return
+
     update_user_stats(user_id, "questions", 1)
 
     try:
@@ -1381,7 +1539,7 @@ async def handle_photo(message: Message):
         prompt = build_prompt_with_mode(user_id, raw_caption)
         chat = get_user_chat(message.chat.id)
 
-        answer_text = await generate_with_typing(message.chat.id, chat, [image, prompt])
+        answer_text = await generate_with_typing(message.chat.id, user_id, chat, [image, prompt])
         await send_formatted_answer(message.chat.id, answer_text)
     except Exception as e:
         logging.error(f"Ошибка при обработке фото: {e}")
@@ -1406,6 +1564,11 @@ async def handle_document(message: Message):
         )
         return
 
+    allowed, reason = check_and_consume_quota(user_id, "text")
+    if not allowed:
+        await message.answer(reason)
+        return
+
     update_user_stats(user_id, "questions", 1)
 
     try:
@@ -1421,7 +1584,7 @@ async def handle_document(message: Message):
         prompt = build_prompt_with_mode(user_id, raw_caption)
 
         chat = get_user_chat(message.chat.id)
-        answer_text = await generate_with_typing(message.chat.id, chat, [file_part, prompt])
+        answer_text = await generate_with_typing(message.chat.id, user_id, chat, [file_part, prompt])
         await send_formatted_answer(message.chat.id, answer_text)
     except Exception as e:
         logging.error(f"Ошибка при обработке документа: {e}")
@@ -1437,6 +1600,11 @@ async def handle_voice(message: Message):
 
     user_id = message.from_user.id
     register_user(user_id)
+    allowed, reason = check_and_consume_quota(user_id, "text")
+    if not allowed:
+        await message.answer(reason)
+        return
+
     update_user_stats(user_id, "questions", 1)
 
     try:
@@ -1451,7 +1619,7 @@ async def handle_voice(message: Message):
         )
 
         chat = get_user_chat(message.chat.id)
-        answer_text = await generate_with_typing(message.chat.id, chat, [audio_part, prompt])
+        answer_text = await generate_with_typing(message.chat.id, user_id, chat, [audio_part, prompt])
         await send_formatted_answer(message.chat.id, answer_text)
     except Exception as e:
         logging.error(f"Ошибка при обработке голосового: {e}")
@@ -1495,7 +1663,7 @@ async def handle_text(message: Message):
         await parse_and_save_reminder(message)
         return
 
-    # 4. Быстрая команда генерации картинки текстом ("нарисуй ...", "сгенерируй фото ...")
+    # 4. Быстрая команда генерации картинки текстом
     img_match = re.match(
         r"^(?:нарисуй|сгенерируй(?:\s+(?:фото|картинку|изображение))?|сделай\s+(?:фото|картинку))\s+(.+)$",
         text,
@@ -1509,7 +1677,6 @@ async def handle_text(message: Message):
     # 5. Построение графика функции
     graph_match = re.match(r"^(?:построй\s+)?график\s+(?:функции\s+)?(.+)$", text, flags=re.IGNORECASE)
     if graph_match:
-        update_user_stats(user_id, "questions", 1)
         formula = graph_match.group(1).strip()
         plot_bytes = await asyncio.to_thread(render_function_plot, formula)
         if plot_bytes:
@@ -1518,18 +1685,27 @@ async def handle_text(message: Message):
                 photo=photo_file,
                 caption=f"📊 <b>График функции:</b> <code>{html.escape(formula)}</code>",
             )
-            chat = get_user_chat(message.chat.id)
-            analysis = await generate_with_typing(
-                message.chat.id,
-                chat,
-                f"Кратко опиши свойства функции {formula}: область определения, нули функции, вершину или асимптоты.",
-            )
-            await send_formatted_answer(message.chat.id, analysis)
+            allowed, _ = check_and_consume_quota(user_id, "text")
+            if allowed:
+                update_user_stats(user_id, "questions", 1)
+                chat = get_user_chat(message.chat.id)
+                analysis = await generate_with_typing(
+                    message.chat.id,
+                    user_id,
+                    chat,
+                    f"Кратко опиши свойства функции {formula}: область определения, нули функции, вершину или асимптоты.",
+                )
+                await send_formatted_answer(message.chat.id, analysis)
             return
 
     # 6. Ответ на задание из тренажёра ВПР/ОГЭ
     exam_state = user_exam_state.get(user_id)
     if exam_state and exam_state.get("waiting_answer"):
+        allowed, reason = check_and_consume_quota(user_id, "text")
+        if not allowed:
+            await message.answer(reason)
+            return
+
         exam_state["waiting_answer"] = False
         update_user_stats(user_id, "exams", 1)
         sub_name = exam_state["subject"]
@@ -1538,7 +1714,7 @@ async def handle_text(message: Message):
             f"Ученик прислал ответ на задание тренажёра ВПР/ОГЭ ({sub_name}): «{text}». "
             "Проверь его ответ, похвали если верно, или разбери решение по шагам и выдели правильный ответ в <blockquote>."
         )
-        answer_text = await generate_with_typing(message.chat.id, chat, check_prompt)
+        answer_text = await generate_with_typing(message.chat.id, user_id, chat, check_prompt)
         next_kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -1554,12 +1730,17 @@ async def handle_text(message: Message):
         return
 
     # 7. Обычный учебный запрос
+    allowed, reason = check_and_consume_quota(user_id, "text")
+    if not allowed:
+        await message.answer(reason)
+        return
+
     update_user_stats(user_id, "questions", 1)
     try:
         prompt = build_prompt_with_mode(user_id, text)
         chat = get_user_chat(message.chat.id)
 
-        answer_text = await generate_with_typing(message.chat.id, chat, prompt)
+        answer_text = await generate_with_typing(message.chat.id, user_id, chat, prompt)
         await send_formatted_answer(message.chat.id, answer_text)
     except Exception as e:
         logging.error(f"Ошибка при обработке текста: {e}")
