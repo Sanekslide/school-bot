@@ -10,14 +10,6 @@ import logging
 from datetime import datetime, timedelta, timezone
 from contextlib import suppress
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
-from fpdf import FPDF
-from gtts import gTTS
-from PIL import Image
-
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatAction, ChatType
@@ -39,10 +31,10 @@ TELEGRAM_TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID")
 
-# Настройки защиты API (можно менять в переменных окружения BotHost без правки кода)
-DAILY_TEXT_LIMIT = int(os.getenv("DAILY_TEXT_LIMIT", "30"))   # Запросов к ИИ в день на юзера
-DAILY_IMG_LIMIT = int(os.getenv("DAILY_IMG_LIMIT", "3"))      # Генераций картинок в день на юзера
-COOLDOWN_SECONDS = float(os.getenv("COOLDOWN_SECONDS", "4"))  # Минимальная пауза между запросами (сек)
+# Настройки защиты API
+DAILY_TEXT_LIMIT = int(os.getenv("DAILY_TEXT_LIMIT", "30"))
+DAILY_IMG_LIMIT = int(os.getenv("DAILY_IMG_LIMIT", "3"))
+COOLDOWN_SECONDS = float(os.getenv("COOLDOWN_SECONDS", "4"))
 
 # Часовой пояс (по умолчанию UTC+8)
 TZ_OFFSET = int(os.getenv("TZ_OFFSET", "8"))
@@ -67,7 +59,7 @@ CHANGELOG = (
     "• <b>📄 Генератор PDF-шпаргалок:</b> кнопка «В PDF» под ответом создаёт готовый файл для печати.\n"
     "• <b>✍️ Проверка сочинений:</b> новый режим с разбором орфографии, пунктуации и примерной оценкой.\n"
     "• <b>🏆 Ударный режим и прогресс:</b> отслеживай серию дней подряд, статистику и лимиты на сегодня.\n"
-    "• <b>🛡 Защита от спама:</b> добавлен антифлуд и справедливые дневные лимиты для стабильной работы бота."
+    "• <b>🛡 Защита от спама и оптимизация:</b> ускорена обработка фото, добавлен антифлуд и дневные лимиты."
 )
 # -----------------------
 
@@ -80,17 +72,97 @@ dp = Dispatcher()
 
 BOT_USERNAME = ""
 
-# Состояния в памяти
-user_chats = {}
-user_modes = {}
-user_flashcards = {}
-user_exam_state = {}
-user_input_state = {}
-media_group_buffer = {}     # media_group_id -> {"messages": [...]}
+# Состояния в памяти с метками времени для автоочистки (TTL)
+user_chats: dict[int, tuple[object, float]] = {}       # session_key -> (chat_obj, last_used_ts)
+user_modes: dict[int, str] = {}
+user_flashcards: dict[int, dict] = {}
+user_exam_state: dict[int, dict] = {}
+user_input_state: dict[int, str] = {}
+media_group_buffer: dict[str, dict] = {}
 
-# Антиспам-трекеры в памяти
-user_last_request_ts = {}   # user_id -> timestamp последнего API-запроса
-user_active_lock = set()    # user_id пользователей, для которых прямо сейчас идёт генерация
+user_last_request_ts: dict[int, float] = {}
+user_active_lock: set[int] = set()
+
+# --- КЭШИРОВАННОЕ ХРАНИЛИЩЕ JSON В ПАМЯТИ ---
+
+
+class JsonStore:
+    """Хранит JSON в оперативной памяти и сбрасывает на диск только при изменениях."""
+
+    def __init__(self, path: str, default_factory):
+        self.path = path
+        self.default_factory = default_factory
+        self._data = None
+        self._dirty = False
+
+    @property
+    def data(self):
+        if self._data is None:
+            if os.path.exists(self.path):
+                try:
+                    with open(self.path, "r", encoding="utf-8") as f:
+                        self._data = json.load(f)
+                except Exception as e:
+                    logging.error(f"Ошибка чтения {self.path}: {e}")
+                    self._data = self.default_factory()
+            else:
+                self._data = self.default_factory()
+        return self._data
+
+    @data.setter
+    def data(self, value):
+        self._data = value
+        self._dirty = True
+
+    def mark_dirty(self):
+        self._dirty = True
+
+    def flush(self):
+        if not self._dirty or self._data is None:
+            return
+        try:
+            tmp_path = f"{self.path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(self._data, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_path, self.path)
+            self._dirty = False
+        except Exception as e:
+            logging.error(f"Ошибка записи {self.path}: {e}")
+
+
+users_store = JsonStore(USERS_FILE, list)
+notes_store = JsonStore(NOTES_FILE, dict)
+reminders_store = JsonStore(REMINDERS_FILE, list)
+stats_store = JsonStore(STATS_FILE, dict)
+limits_store = JsonStore(LIMITS_FILE, dict)
+
+ALL_STORES = (users_store, notes_store, reminders_store, stats_store, limits_store)
+_users_cache_set: set[int] | None = None
+
+
+def get_users_set() -> set[int]:
+    global _users_cache_set
+    if _users_cache_set is None:
+        _users_cache_set = set(users_store.data)
+    return _users_cache_set
+
+
+def register_user(user_id: int):
+    users = get_users_set()
+    if user_id not in users:
+        users.add(user_id)
+        users_store.data = list(users)
+
+
+def is_admin(user_id: int) -> bool:
+    return bool(ADMIN_ID and str(user_id) == str(ADMIN_ID))
+
+
+def get_today_str() -> str:
+    return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+
+
+# --- РЕЖИМЫ И СИСТЕМНЫЙ ПРОМПТ ---
 
 MODES = {
     "detailed": {
@@ -193,58 +265,19 @@ main_keyboard = ReplyKeyboardMarkup(
 )
 
 
-# --- РАБОТА С JSON-БАЗАМИ, ЛИМИТАМИ И СТАТИСТИКОЙ ---
-
-
-def read_json(path: str, default):
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as e:
-            logging.error(f"Ошибка чтения {path}: {e}")
-    return default
-
-
-def write_json(path: str, data):
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        logging.error(f"Ошибка записи {path}: {e}")
-
-
-def register_user(user_id: int):
-    users = set(read_json(USERS_FILE, []))
-    if user_id not in users:
-        users.add(user_id)
-        write_json(USERS_FILE, list(users))
-
-
-def is_admin(user_id: int) -> bool:
-    return bool(ADMIN_ID and str(user_id) == str(ADMIN_ID))
-
-
-def get_today_str() -> str:
-    return datetime.now(LOCAL_TZ).strftime("%Y-%m-%d")
+# --- ЛИМИТЫ И СТАТИСТИКА ---
 
 
 def get_user_daily_usage(user_id: int) -> dict:
-    """Возвращает текущее использование лимитов пользователя за сегодня."""
-    all_limits = read_json(LIMITS_FILE, {})
     uid = str(user_id)
     today = get_today_str()
-    record = all_limits.get(uid)
+    record = limits_store.data.get(uid)
     if not record or record.get("date") != today:
         return {"date": today, "text": 0, "img": 0}
     return record
 
 
 def check_and_consume_quota(user_id: int, quota_type: str = "text") -> tuple[bool, str]:
-    """
-    Проверяет антиспам-паузу, параллельную блокировку и дневной лимит.
-    Для ADMIN_ID всегда возвращает (True, "").
-    """
     if is_admin(user_id):
         return True, ""
 
@@ -258,10 +291,9 @@ def check_and_consume_quota(user_id: int, quota_type: str = "text") -> tuple[boo
         wait_sec = max(1, int(round(COOLDOWN_SECONDS - elapsed)))
         return False, f"🛡 <b>Слишком быстро!</b> Подожди <b>{wait_sec} сек.</b> перед следующим запросом."
 
-    all_limits = read_json(LIMITS_FILE, {})
     uid = str(user_id)
     today = get_today_str()
-    record = all_limits.get(uid)
+    record = limits_store.data.get(uid)
 
     if not record or record.get("date") != today:
         record = {"date": today, "text": 0, "img": 0}
@@ -283,21 +315,19 @@ def check_and_consume_quota(user_id: int, quota_type: str = "text") -> tuple[boo
             )
         record["text"] += 1
 
-    all_limits[uid] = record
-    write_json(LIMITS_FILE, all_limits)
+    limits_store.data[uid] = record
+    limits_store.mark_dirty()
     user_last_request_ts[user_id] = now_mono
     return True, ""
 
 
 def update_user_stats(user_id: int, field: str = "questions", inc: int = 1):
-    """Обновляет статистику ученика и ударный режим (streak)."""
-    all_stats = read_json(STATS_FILE, {})
     uid = str(user_id)
     now_dt = datetime.now(LOCAL_TZ)
     today_str = now_dt.strftime("%Y-%m-%d")
     yesterday_str = (now_dt - timedelta(days=1)).strftime("%Y-%m-%d")
 
-    st = all_stats.setdefault(
+    st = stats_store.data.setdefault(
         uid,
         {
             "questions": 0,
@@ -311,14 +341,11 @@ def update_user_stats(user_id: int, field: str = "questions", inc: int = 1):
 
     last_day = st.get("last_active", "")
     if last_day != today_str:
-        if last_day == yesterday_str:
-            st["streak"] = st.get("streak", 0) + 1
-        else:
-            st["streak"] = 1
+        st["streak"] = (st.get("streak", 0) + 1) if last_day == yesterday_str else 1
         st["last_active"] = today_str
 
     st[field] = st.get(field, 0) + inc
-    write_json(STATS_FILE, all_stats)
+    stats_store.mark_dirty()
 
 
 def should_respond_in_group(message: Message) -> bool:
@@ -341,21 +368,24 @@ def strip_bot_mention(text: str) -> str:
         return ""
     if BOT_USERNAME:
         text = re.sub(rf"@{re.escape(BOT_USERNAME)}\b", "", text, flags=re.IGNORECASE)
-    text = re.sub(r"^/ask\b", "", text, flags=re.IGNORECASE)
-    return text.strip()
+    return re.sub(r"^/ask\b", "", text, flags=re.IGNORECASE).strip()
 
 
 # --- КЛАВИАТУРЫ ---
 
 
 def get_mode_inline_keyboard(current_key: str) -> InlineKeyboardMarkup:
-    buttons = []
-    for key, info in MODES.items():
-        prefix = "✅ " if key == current_key else ""
-        buttons.append(
-            [InlineKeyboardButton(text=f"{prefix}{info['title']}", callback_data=f"mode:{key}")]
-        )
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"{'✅ ' if key == current_key else ''}{info['title']}",
+                    callback_data=f"mode:{key}",
+                )
+            ]
+            for key, info in MODES.items()
+        ]
+    )
 
 
 def get_answer_actions_keyboard() -> InlineKeyboardMarkup:
@@ -379,14 +409,15 @@ def get_answer_actions_keyboard() -> InlineKeyboardMarkup:
 
 def get_exam_subjects_keyboard() -> InlineKeyboardMarkup:
     items = list(EXAM_SUBJECTS.items())
-    rows = []
-    for i in range(0, len(items), 2):
-        row = [
-            InlineKeyboardButton(text=title, callback_data=f"exam_sub:{key}")
-            for key, title in items[i : i + 2]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=title, callback_data=f"exam_sub:{key}")
+                for key, title in items[i : i + 2]
+            ]
+            for i in range(0, len(items), 2)
         ]
-        rows.append(row)
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+    )
 
 
 def get_flashcard_keyboard(show_answer: bool) -> InlineKeyboardMarkup:
@@ -423,24 +454,40 @@ def get_admin_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-# --- GEMINI, ГЕНЕРАЦИЯ КАРТИНОК, PDF И ГРАФИКИ ---
+# --- GEMINI, ОБРАБОТКА ИЗОБРАЖЕНИЙ, PDF И ГРАФИКИ ---
 
 
 def get_user_chat(session_key: int):
-    if session_key not in user_chats:
-        user_chats[session_key] = client.chats.create(
+    now = time.monotonic()
+    entry = user_chats.get(session_key)
+    if entry is None:
+        chat = client.chats.create(
             model="gemini-3.5-flash-lite",
             config=types.GenerateContentConfig(
                 system_instruction=BASE_SYSTEM_PROMPT,
             ),
         )
-    return user_chats[session_key]
+    else:
+        chat, _ = entry
+    user_chats[session_key] = (chat, now)
+    return chat
 
 
 def build_prompt_with_mode(user_id: int, text: str) -> str:
     mode_key = user_modes.get(user_id, DEFAULT_MODE)
-    mode_instruction = MODES[mode_key]["prompt"]
-    return f"[{mode_instruction}]\n\nЗапрос ученика: {text}"
+    return f"[{MODES[mode_key]['prompt']}]\n\nЗапрос ученика: {text}"
+
+
+def decode_and_resize_image(raw_bytes: bytes, max_side: int = 1600):
+    """Декодирует и сжимает слишком большие фото в отдельном потоке, экономя RAM и трафик API."""
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(raw_bytes))
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    if max(img.size) > max_side:
+        img.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+    return img
 
 
 async def keep_typing(chat_id: int, stop_event: asyncio.Event, action=ChatAction.TYPING):
@@ -454,7 +501,6 @@ async def keep_typing(chat_id: int, stop_event: asyncio.Event, action=ChatAction
 
 
 async def generate_with_typing(chat_id: int, user_id: int, chat, content):
-    """Выполняет запрос к Gemini с индикатором 'печатает...' и блокировкой параллельного спама."""
     user_active_lock.add(user_id)
     stop_event = asyncio.Event()
     typing_task = asyncio.create_task(keep_typing(chat_id, stop_event))
@@ -468,7 +514,6 @@ async def generate_with_typing(chat_id: int, user_id: int, chat, content):
 
 
 async def generate_and_send_image(chat_id: int, user_id: int, prompt_ru: str):
-    """Генерирует изображение через Imagen 3 с защитой от спама."""
     allowed, reason = check_and_consume_quota(user_id, "img")
     if not allowed:
         await bot.send_message(chat_id, reason)
@@ -480,18 +525,20 @@ async def generate_and_send_image(chat_id: int, user_id: int, prompt_ru: str):
         keep_typing(chat_id, stop_event, action=ChatAction.UPLOAD_PHOTO)
     )
     try:
-        translate_resp = await asyncio.to_thread(
-            client.models.generate_content,
-            model="gemini-3.5-flash-lite",
-            contents=(
-                "Translate and expand this image generation prompt into detailed English for an AI image generator. "
-                "Keep it clean, high quality, and safe. Return ONLY the English prompt without quotes or explanations:\n"
-                f"{prompt_ru}"
-            ),
-        )
-        en_prompt = (translate_resp.text or prompt_ru).strip()
+        def translate_and_generate():
+            # Если запрос уже на латинице — не тратим лишний вызов на перевод
+            if re.search(r"[а-яА-ЯёЁ]", prompt_ru):
+                tr = client.models.generate_content(
+                    model="gemini-3.5-flash-lite",
+                    contents=(
+                        "Translate this image prompt into clear English for an AI image generator. "
+                        "Return ONLY the English prompt:\n" + prompt_ru
+                    ),
+                )
+                en_prompt = (tr.text or prompt_ru).strip()
+            else:
+                en_prompt = prompt_ru
 
-        def call_imagen():
             result = client.models.generate_images(
                 model="imagen-3.0-generate-002",
                 prompt=en_prompt,
@@ -504,7 +551,7 @@ async def generate_and_send_image(chat_id: int, user_id: int, prompt_ru: str):
                 return result.generated_images[0].image.image_bytes
             return None
 
-        img_bytes = await asyncio.to_thread(call_imagen)
+        img_bytes = await asyncio.to_thread(translate_and_generate)
         if not img_bytes:
             await bot.send_message(
                 chat_id,
@@ -541,52 +588,37 @@ async def send_formatted_answer(
         get_answer_actions_keyboard() if with_actions else None
     )
 
-    if len(text) <= 4000:
+    chunks = [text] if len(text) <= 4000 else [text[i : i + 4000] for i in range(0, len(text), 4000)]
+    for idx, chunk in enumerate(chunks):
+        current_markup = markup if idx == len(chunks) - 1 else None
         try:
             await bot.send_message(
                 chat_id=chat_id,
-                text=text,
+                text=chunk,
                 parse_mode=ParseMode.HTML,
-                reply_markup=markup,
+                reply_markup=current_markup,
             )
         except Exception:
             await bot.send_message(
                 chat_id=chat_id,
-                text=html.unescape(text),
+                text=html.unescape(chunk),
                 parse_mode=None,
-                reply_markup=markup,
+                reply_markup=current_markup,
             )
-    else:
-        chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)]
-        for idx, chunk in enumerate(chunks):
-            is_last = idx == len(chunks) - 1
-            current_markup = markup if is_last else None
-            try:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=chunk,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=current_markup,
-                )
-            except Exception:
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=html.unescape(chunk),
-                    parse_mode=None,
-                    reply_markup=current_markup,
-                )
 
 
 def generate_pdf_bytes(plain_text: str) -> bytes:
+    from fpdf import FPDF
+
     pdf = FPDF()
     pdf.set_auto_page_break(auto=True, margin=15)
     pdf.add_page()
 
-    font_candidates = [
+    font_candidates = (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/dejavu/DejaVuSans.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
-    ]
+    )
     font_path = next((p for p in font_candidates if os.path.exists(p)), None)
 
     if font_path:
@@ -599,10 +631,7 @@ def generate_pdf_bytes(plain_text: str) -> bytes:
     pdf.cell(0, 10, f"Шпаргалка • ИИ-Репетитор ({date_str})", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(3)
 
-    if font_path:
-        pdf.set_font("CustomFont", size=11)
-    else:
-        pdf.set_font("Helvetica", size=11)
+    pdf.set_font("CustomFont" if font_path else "Helvetica", size=11)
 
     clean_text = re.sub(r"[^\w\s.,!?;:()\[\]{}\-+*/=<>«»\"'№%@#&—–\n]", "", plain_text)
     for line in clean_text.split("\n"):
@@ -615,6 +644,12 @@ def generate_pdf_bytes(plain_text: str) -> bytes:
 
 
 def render_function_plot(expr_str: str) -> bytes | None:
+    """Ленивый импорт matplotlib/numpy экономит память до первого вызова графика."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
     cleaned = expr_str.strip().lower()
     if "=" in cleaned:
         cleaned = cleaned.split("=", 1)[1].strip()
@@ -624,8 +659,9 @@ def render_function_plot(expr_str: str) -> bytes | None:
     expr = re.sub(r"\)(x|\()", r")*\1", expr)
     expr = expr.replace("tg(", "tan(").replace("ctg(", "1/tan(")
 
+    x_vals = np.linspace(-10, 10, 800)
     allowed_env = {
-        "x": None,
+        "x": x_vals,
         "sin": np.sin,
         "cos": np.cos,
         "tan": np.tan,
@@ -638,9 +674,6 @@ def render_function_plot(expr_str: str) -> bytes | None:
         "e": np.e,
     }
 
-    x_vals = np.linspace(-10, 10, 1000)
-    allowed_env["x"] = x_vals
-
     try:
         y_vals = eval(expr, {"__builtins__": {}}, allowed_env)
         if isinstance(y_vals, (int, float)):
@@ -651,7 +684,7 @@ def render_function_plot(expr_str: str) -> bytes | None:
         logging.warning(f"Не удалось построить график для '{expr_str}': {e}")
         return None
 
-    fig, ax = plt.subplots(figsize=(6.5, 5), dpi=140)
+    fig, ax = plt.subplots(figsize=(6.5, 5), dpi=130)
     fig.patch.set_facecolor("#111622")
     ax.set_facecolor("#161d2e")
 
@@ -677,41 +710,61 @@ def render_function_plot(expr_str: str) -> bytes | None:
     return buf.read()
 
 
-# --- ФОНОВЫЕ ЗАДАЧИ ---
+# --- ФОНОВЫЕ ЗАДАЧИ (СБРОС КЭША НА ДИСК, ОЧИСТКА RAM, НАПОМИНАНИЯ, ОБНОВЛЕНИЯ) ---
 
 
-async def reminders_worker():
+async def background_maintenance_worker():
+    """Каждые 15 секунд сохраняет изменённые JSON на диск, проверяет напоминания и чистит старые чаты из RAM."""
+    tick = 0
     while True:
+        await asyncio.sleep(15)
+        tick += 1
+
+        # 1. Сохранение кэшированных баз на диск
+        for store in ALL_STORES:
+            store.flush()
+
+        # 2. Проверка наступивших напоминаний
         try:
-            reminders = read_json(REMINDERS_FILE, [])
-            now_ts = int(time.time())
-            remaining = []
-            changed = False
-
-            for item in reminders:
-                if item.get("due_ts", 0) <= now_ts:
-                    changed = True
-                    with suppress(Exception):
-                        await bot.send_message(
-                            chat_id=item["user_id"],
-                            text=(
-                                "⏰ <b>Напоминание об учёбе!</b>\n\n"
-                                f"<blockquote>{html.escape(item['text'])}</blockquote>"
-                            ),
-                            reply_markup=main_keyboard,
-                        )
-                else:
-                    remaining.append(item)
-
-            if changed:
-                write_json(REMINDERS_FILE, remaining)
+            reminders = reminders_store.data
+            if reminders:
+                now_ts = int(time.time())
+                remaining = []
+                changed = False
+                for item in reminders:
+                    if item.get("due_ts", 0) <= now_ts:
+                        changed = True
+                        with suppress(Exception):
+                            await bot.send_message(
+                                chat_id=item["user_id"],
+                                text=(
+                                    "⏰ <b>Напоминание об учёбе!</b>\n\n"
+                                    f"<blockquote>{html.escape(item['text'])}</blockquote>"
+                                ),
+                                reply_markup=main_keyboard,
+                            )
+                    else:
+                        remaining.append(item)
+                if changed:
+                    reminders_store.data = remaining
+                    reminders_store.flush()
         except Exception as e:
             logging.error(f"Ошибка в воркере напоминаний: {e}")
 
-        await asyncio.sleep(20)
+        # 3. Раз в 5 минут чистим неактивные сессии из RAM (старше 1 часа)
+        if tick % 20 == 0:
+            now_mono = time.monotonic()
+            expired_chats = [k for k, (_, ts) in user_chats.items() if now_mono - ts > 3600]
+            for k in expired_chats:
+                user_chats.pop(k, None)
+
+            expired_ts = [k for k, ts in user_last_request_ts.items() if now_mono - ts > 600]
+            for k in expired_ts:
+                user_last_request_ts.pop(k, None)
 
 
 async def notify_all_on_update():
+    """Асинхронная фоновая рассылка при обновлении версии — не задерживает старт бота."""
     saved_version = ""
     if os.path.exists(VERSION_FILE):
         with open(VERSION_FILE, "r", encoding="utf-8") as f:
@@ -720,11 +773,10 @@ async def notify_all_on_update():
     if saved_version == BOT_VERSION:
         return
 
-    users = set(read_json(USERS_FILE, []))
     if ADMIN_ID:
-        users.add(int(ADMIN_ID))
-        write_json(USERS_FILE, list(users))
+        register_user(int(ADMIN_ID))
 
+    users = list(get_users_set())
     text = (
         f"✨ <b>Бот обновился до версии {BOT_VERSION}!</b>\n\n"
         f"<blockquote><b>Что нового:</b>\n{CHANGELOG}</blockquote>\n\n"
@@ -740,7 +792,11 @@ async def notify_all_on_update():
         except Exception as e:
             logging.warning(f"Не удалось отправить пользователю {uid}: {e}")
 
-    write_json(USERS_FILE, list(active_users))
+    global _users_cache_set
+    _users_cache_set = active_users
+    users_store.data = list(active_users)
+    users_store.flush()
+
     with open(VERSION_FILE, "w", encoding="utf-8") as f:
         f.write(BOT_VERSION)
 
@@ -749,10 +805,10 @@ async def notify_all_on_update():
 
 
 def build_admin_dashboard_text() -> str:
-    users = read_json(USERS_FILE, [])
-    stats = read_json(STATS_FILE, {})
-    notes = read_json(NOTES_FILE, {})
-    limits = read_json(LIMITS_FILE, {})
+    users = get_users_set()
+    stats = stats_store.data
+    notes = notes_store.data
+    limits = limits_store.data
     today_str = get_today_str()
 
     active_today = sum(1 for v in stats.values() if v.get("last_active") == today_str)
@@ -773,7 +829,8 @@ def build_admin_dashboard_text() -> str:
         f"• 🔥 Активных сегодня: <b>{active_today}</b>\n"
         f"• 💬 Всего решено задач: <b>{total_questions}</b>\n"
         f"• 🎨 Всего создано фото: <b>{total_images}</b>\n"
-        f"• 📌 Записей в блокнотах: <b>{total_notes}</b>\n\n"
+        f"• 📌 Записей в блокнотах: <b>{total_notes}</b>\n"
+        f"• 🧠 Активных чатов в RAM: <b>{len(user_chats)}</b>\n\n"
         f"<b>Расход API за сегодня (без админа):</b>\n"
         f"• Запросов к ИИ: <b>{today_text_calls}</b> (лимит {DAILY_TEXT_LIMIT}/юзер)\n"
         f"• Генераций фото: <b>{today_img_calls}</b> (лимит {DAILY_IMG_LIMIT}/юзер)"
@@ -805,7 +862,8 @@ async def handle_admin_callbacks(callback: CallbackQuery):
         return
 
     if action == "reset_limits":
-        write_json(LIMITS_FILE, {})
+        limits_store.data = {}
+        limits_store.flush()
         with suppress(Exception):
             await callback.message.edit_text(
                 build_admin_dashboard_text(), reply_markup=get_admin_keyboard()
@@ -825,6 +883,9 @@ async def handle_admin_callbacks(callback: CallbackQuery):
 
     if action == "backup":
         await callback.answer("Собираю архив...")
+        for store in ALL_STORES:
+            store.flush()
+
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for fname in ("users.json", "notes.json", "reminders.json", "stats.json", "limits.json"):
@@ -842,7 +903,7 @@ async def handle_admin_callbacks(callback: CallbackQuery):
 
 
 async def execute_broadcast(message: Message):
-    users = read_json(USERS_FILE, [])
+    users = list(get_users_set())
     sent = 0
     failed = 0
     status = await message.answer(f"⏳ Начинаю рассылку для {len(users)} пользователей...")
@@ -939,10 +1000,9 @@ async def open_image_generator(message: Message):
 async def show_progress(message: Message):
     user_id = message.from_user.id
     register_user(user_id)
-    all_stats = read_json(STATS_FILE, {})
-    st = all_stats.get(
+    st = stats_store.data.get(
         str(user_id),
-        {"questions": 0, "cards": 0, "exams": 0, "images": 0, "streak": 0, "last_active": "—"},
+        {"questions": 0, "cards": 0, "exams": 0, "images": 0, "streak": 0},
     )
 
     streak = st.get("streak", 0)
@@ -1074,8 +1134,7 @@ async def generate_flashcards(chat_id: int, user_id: int, topic_prompt: str):
         response = await asyncio.to_thread(
             chat.send_message, f"{system_json_prompt}\n\nТема: {topic_prompt}"
         )
-        raw = (response.text or "").strip()
-        raw = re.sub(r"^```json\s*|\s*```$", "", raw).strip()
+        raw = re.sub(r"^```json\s*|\s*```$", "", (response.text or "").strip()).strip()
         cards = json.loads(raw)
         if not isinstance(cards, list) or not cards:
             raise ValueError("Пустой список карточек")
@@ -1174,8 +1233,7 @@ async def handle_flashcard_callbacks(callback: CallbackQuery):
 async def open_notebook(message: Message):
     user_id = str(message.from_user.id)
     register_user(message.from_user.id)
-    all_notes = read_json(NOTES_FILE, {})
-    notes = all_notes.get(user_id, [])
+    notes = notes_store.data.get(user_id, [])
 
     if not notes:
         await message.answer(
@@ -1206,7 +1264,7 @@ async def open_notebook(message: Message):
 async def view_note(callback: CallbackQuery):
     user_id = str(callback.from_user.id)
     idx = int(callback.data.split(":", 1)[1])
-    notes = read_json(NOTES_FILE, {}).get(user_id, [])[-10:]
+    notes = notes_store.data.get(user_id, [])[-10:]
 
     if 0 <= idx < len(notes):
         note = notes[idx]
@@ -1220,13 +1278,11 @@ async def view_note(callback: CallbackQuery):
 async def delete_note(callback: CallbackQuery):
     user_id = str(callback.from_user.id)
     idx = int(callback.data.split(":", 1)[1])
-    all_notes = read_json(NOTES_FILE, {})
-    notes = all_notes.get(user_id, [])
+    notes = notes_store.data.get(user_id, [])
 
     if 0 <= idx < len(notes):
         notes.pop(idx)
-        all_notes[user_id] = notes
-        write_json(NOTES_FILE, all_notes)
+        notes_store.mark_dirty()
         await callback.answer("Запись удалена")
         with suppress(Exception):
             await callback.message.edit_text("🗑 <b>Запись удалена.</b> Нажми «📚 Мой блокнот», чтобы обновить список.")
@@ -1243,7 +1299,7 @@ async def open_reminders_menu(message: Message):
     register_user(user_id)
     user_input_state[user_id] = "awaiting_reminder"
 
-    reminders = [r for r in read_json(REMINDERS_FILE, []) if r["user_id"] == user_id]
+    reminders = [r for r in reminders_store.data if r["user_id"] == user_id]
     active_block = ""
     if reminders:
         items = []
@@ -1291,15 +1347,14 @@ async def parse_and_save_reminder(message: Message):
             await message.answer("⚠️ Это время уже прошло. Укажи время в будущем!")
             return
 
-        reminders = read_json(REMINDERS_FILE, [])
-        reminders.append(
+        reminders_store.data.append(
             {
                 "user_id": user_id,
                 "due_ts": due_ts,
                 "text": parsed["task"],
             }
         )
-        write_json(REMINDERS_FILE, reminders)
+        reminders_store.mark_dirty()
         user_input_state.pop(user_id, None)
 
         pretty_time = target_dt.strftime("%d.%m.%Y в %H:%M")
@@ -1348,15 +1403,14 @@ async def callback_quick_action(callback: CallbackQuery):
 
     if action == "save_note":
         raw_html = callback.message.html_text or callback.message.text or ""
-        all_notes = read_json(NOTES_FILE, {})
-        user_notes = all_notes.setdefault(str(user_id), [])
+        user_notes = notes_store.data.setdefault(str(user_id), [])
         user_notes.append(
             {
                 "date": datetime.now(LOCAL_TZ).strftime("%d.%m %H:%M"),
                 "text": raw_html,
             }
         )
-        write_json(NOTES_FILE, all_notes)
+        notes_store.mark_dirty()
         await callback.answer("📌 Сохранено в «Мой блокнот»!", show_alert=False)
         return
 
@@ -1397,6 +1451,8 @@ async def callback_quick_action(callback: CallbackQuery):
             lang = "ru" if cyrillic_count > 10 else "en"
 
             def synthesize():
+                from gtts import gTTS
+
                 buf = io.BytesIO()
                 tts = gTTS(text=clean_for_speech, lang=lang)
                 tts.write_to_fp(buf)
@@ -1486,7 +1542,8 @@ async def process_media_group(group_id: str):
             photo = msg.photo[-1]
             file_info = await bot.get_file(photo.file_id)
             photo_bytes = await bot.download_file(file_info.file_path)
-            images.append(Image.open(io.BytesIO(photo_bytes.read())))
+            img = await asyncio.to_thread(decode_and_resize_image, photo_bytes.read())
+            images.append(img)
 
         caption_text = raw_caption or f"Разбери все задания на этих {len(images)} фотографиях по порядку."
         prompt = build_prompt_with_mode(user_id, caption_text)
@@ -1533,7 +1590,7 @@ async def handle_photo(message: Message):
         photo = message.photo[-1]
         file_info = await bot.get_file(photo.file_id)
         photo_bytes = await bot.download_file(file_info.file_path)
-        image = Image.open(io.BytesIO(photo_bytes.read()))
+        image = await asyncio.to_thread(decode_and_resize_image, photo_bytes.read())
 
         raw_caption = strip_bot_mention(message.caption or "") or "Разбери задание на этом фото."
         prompt = build_prompt_with_mode(user_id, raw_caption)
@@ -1633,13 +1690,11 @@ async def handle_text(message: Message):
     user_id = message.from_user.id
     register_user(user_id)
 
-    # 1. Админская рассылка
     if is_admin(user_id) and user_input_state.get(user_id) == "awaiting_broadcast":
         user_input_state.pop(user_id, None)
         await execute_broadcast(message)
         return
 
-    # 2. Фильтр групповых чатов
     if not should_respond_in_group(message):
         return
 
@@ -1647,7 +1702,6 @@ async def handle_text(message: Message):
     if not text:
         return
 
-    # 3. Специальные состояния ввода
     input_mode = user_input_state.get(user_id)
     if input_mode == "awaiting_image_prompt":
         user_input_state.pop(user_id, None)
@@ -1663,18 +1717,15 @@ async def handle_text(message: Message):
         await parse_and_save_reminder(message)
         return
 
-    # 4. Быстрая команда генерации картинки текстом
     img_match = re.match(
         r"^(?:нарисуй|сгенерируй(?:\s+(?:фото|картинку|изображение))?|сделай\s+(?:фото|картинку))\s+(.+)$",
         text,
         flags=re.IGNORECASE,
     )
     if img_match:
-        img_prompt = img_match.group(1).strip()
-        await generate_and_send_image(message.chat.id, user_id, img_prompt)
+        await generate_and_send_image(message.chat.id, user_id, img_match.group(1).strip())
         return
 
-    # 5. Построение графика функции
     graph_match = re.match(r"^(?:построй\s+)?график\s+(?:функции\s+)?(.+)$", text, flags=re.IGNORECASE)
     if graph_match:
         formula = graph_match.group(1).strip()
@@ -1698,7 +1749,6 @@ async def handle_text(message: Message):
                 await send_formatted_answer(message.chat.id, analysis)
             return
 
-    # 6. Ответ на задание из тренажёра ВПР/ОГЭ
     exam_state = user_exam_state.get(user_id)
     if exam_state and exam_state.get("waiting_answer"):
         allowed, reason = check_and_consume_quota(user_id, "text")
@@ -1729,7 +1779,6 @@ async def handle_text(message: Message):
         await send_formatted_answer(message.chat.id, answer_text, custom_markup=next_kb)
         return
 
-    # 7. Обычный учебный запрос
     allowed, reason = check_and_consume_quota(user_id, "text")
     if not allowed:
         await message.answer(reason)
@@ -1755,9 +1804,13 @@ async def main():
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
 
-    asyncio.create_task(reminders_worker())
-    await notify_all_on_update()
-    await dp.start_polling(bot)
+    asyncio.create_task(background_maintenance_worker())
+    asyncio.create_task(notify_all_on_update())
+    try:
+        await dp.start_polling(bot)
+    finally:
+        for store in ALL_STORES:
+            store.flush()
 
 
 if __name__ == "__main__":
