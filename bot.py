@@ -4,12 +4,20 @@ import asyncio
 import html
 import io
 import logging
+from contextlib import suppress
 from PIL import Image
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiogram.enums import ParseMode, ChatAction
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
 from google import genai
 from google.genai import types
 
@@ -18,22 +26,24 @@ TELEGRAM_TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ADMIN_ID = os.getenv("ADMIN_ID")
 
-# Папка на BotHost, которая сохраняется между перезапусками
+# Постоянное хранилище BotHost (не стирается при перезапусках)
 DATA_DIR = os.getenv("DATA_DIR", "/app/data")
 os.makedirs(DATA_DIR, exist_ok=True)
 
 USERS_FILE = os.path.join(DATA_DIR, "users.json")
 VERSION_FILE = os.path.join(DATA_DIR, "last_version.txt")
 
-# --- БЛОК ОБНОВЛЕНИЙ (меняй версию и список при каждом апдейте) ---
-BOT_VERSION = "2.0"
+# --- БЛОК ОБНОВЛЕНИЙ ---
+BOT_VERSION = "2.1"
 CHANGELOG = (
-    "• <b>Голосовые сообщения:</b> теперь можно надиктовать вопрос в микрофон.\n"
-    "• <b>PDF и документы:</b> бот читает учебники, конспекты и фото без сжатия.\n"
-    "• <b>Режимы в меню:</b> «Подробный разбор», «Только ответ», «Проверь решение» и «Мини-тест».\n"
-    "• <b>Красивое оформление:</b> формулы и термины выделяются жирным шрифтом и блоками кода."
+    "• <b>Новый интерфейс:</b> компактная панель внизу и быстрые кнопки под каждым ответом "
+    "(«Объясни проще», «Похожая задача», «Проверить себя»).\n"
+    "• <b>Карточки и спойлеры:</b> итоговые ответы выделяются в аккуратные рамки, а ответы "
+    "в тестах скрыты под спойлером.\n"
+    "• <b>Живой статус:</b> вместо лишних сообщений «Думаю...» бот показывает статус «печатает...» "
+    "и сразу присылает готовый разбор."
 )
-# ------------------------------------------------------------------
+# -----------------------
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 bot = Bot(
@@ -46,58 +56,99 @@ user_chats = {}
 user_modes = {}
 
 MODES = {
-    "📚 Подробный разбор": (
-        "Режим ПОДРОБНОГО РАЗБОРА: объясняй решение шаг за шагом простым и понятным языком, "
-        "раскрывай логику действий и в конце четко выделяй итоговый ответ."
-    ),
-    "⚡ Только ответ": (
-        "Режим КРАТКОГО ОТВЕТА: дай максимально сжатый и точный ответ без длинных вступлений "
-        "и лишней теории — только суть, ключевая формула или итоговое число."
-    ),
-    "📝 Проверь решение": (
-        "Режим ПРОВЕРКИ: пользователь прислал свое решение или черновик. Не просто выдавай готовый ответ, "
-        "а внимательно проверь каждый шаг, похвали за верные действия, укажи на конкретную ошибку (если она есть) "
-        "и подскажи, как довести решение до правильного результата."
-    ),
-    "🎯 Мини-тест": (
-        "Режим ПРОВЕРКИ ЗНАНИЙ: на основе текущей темы или присланного материала составь короткий тест "
-        "из 4 вопросов (с вариантами ответа или коротким ответом), чтобы ученик мог проверить себя. "
-        "Не пиши правильные ответы сразу — дождись, пока ученик ответит, а затем проверь его."
-    ),
+    "detailed": {
+        "title": "📚 Подробный разбор",
+        "desc": "Пошаговое решение с понятными объяснениями",
+        "prompt": (
+            "Режим ПОДРОБНОГО РАЗБОРА: объясняй решение шаг за шагом простым и понятным языком, "
+            "раскрывай логику действий и в конце четко выделяй итоговый ответ в тег <blockquote>."
+        ),
+    },
+    "short": {
+        "title": "⚡ Только ответ",
+        "desc": "Краткий итог или формула без лишней теории",
+        "prompt": (
+            "Режим КРАТКОГО ОТВЕТА: дай максимально сжатый и точный ответ без длинных вступлений — "
+            "только суть, ключевая формула или итоговое число внутри тега <blockquote>."
+        ),
+    },
+    "check": {
+        "title": "📝 Проверь решение",
+        "desc": "Поиск ошибок в твоём черновике с подсказками",
+        "prompt": (
+            "Режим ПРОВЕРКИ: пользователь прислал свое решение или черновик. Не просто выдавай готовый ответ, "
+            "а внимательно проверь каждый шаг, похвали за верные действия, укажи на конкретную ошибку (если она есть) "
+            "и подскажи, как довести решение до правильного результата."
+        ),
+    },
+    "quiz": {
+        "title": "🎯 Мини-тест",
+        "desc": "4 вопроса по теме со скрытыми ответами",
+        "prompt": (
+            "Режим ПРОВЕРКИ ЗНАНИЙ: на основе текущей темы или присланного материала составь короткий тест "
+            "из 4 вопросов. В конце сообщения добавь блок с правильными ответами, полностью спрятав их внутрь "
+            "тега <tg-spoiler>...</tg-spoiler>, чтобы ученик мог нажать и проверить себя сам."
+        ),
+    },
 }
 
-DEFAULT_MODE = "📚 Подробный разбор"
+DEFAULT_MODE = "detailed"
 
 BASE_SYSTEM_PROMPT = (
-    "Ты — универсальный и понятный репетитор для ученика 8 класса по всем школьным предметам: "
+    "Ты — современный, дружелюбный и понятный репетитор для ученика 8 класса по всем школьным предметам: "
     "алгебре, геометрии, биологии, физике, химии, русскому и английскому языкам, истории, "
     "обществознанию, географии и информатике. "
     "1. Помни контекст предыдущих сообщений в рамках текущей темы, чтобы отвечать на уточняющие вопросы. "
     "2. Не используй сложную разметку LaTeX со знаками доллара ($), пиши формулы обычными "
     "читаемыми символами (x^2, sqrt(25), H2O, 1/2). "
-    "3. Для оформления текста используй ТОЛЬКО базовые HTML-теги Telegram: <b>жирный</b> для важных "
-    "терминов и итоговых ответов, <i>курсив</i> для примечаний и <pre>код</pre> для программ. "
-    "Никогда не используй Markdown (** или ##) и не используй никакие другие HTML-теги вроде <br>, <p> или <ul>."
+    "3. Для красивого оформления используй ТОЛЬКО разрешённые HTML-теги Telegram:\n"
+    "   - <b>текст</b> для заголовков шагов, важных терминов и формул;\n"
+    "   - <i>текст</i> для коротких пояснений и подсказок;\n"
+    "   - <blockquote><b>Ответ:</b> ...</blockquote> для выделения итогового ответа или главного правила в рамку;\n"
+    "   - <tg-spoiler>текст</tg-spoiler> для скрытия ответов в тестах и самопроверках;\n"
+    "   - <pre>код</pre> для программ по информатике.\n"
+    "Никогда не используй Markdown (** или ##) и не используй теги <br>, <p>, <ul>, <li> — делай списки обычными точками (•) или цифрами."
 )
 
+# Компактная нижняя клавиатура
 main_keyboard = ReplyKeyboardMarkup(
     keyboard=[
         [
-            KeyboardButton(text="📚 Подробный разбор"),
-            KeyboardButton(text="⚡ Только ответ"),
-        ],
-        [
-            KeyboardButton(text="📝 Проверь решение"),
-            KeyboardButton(text="🎯 Мини-тест"),
-        ],
-        [KeyboardButton(text="🔄 Новая тема / Очистить память")],
+            KeyboardButton(text="🎛 Режим работы"),
+            KeyboardButton(text="🔄 Новая тема"),
+        ]
     ],
     resize_keyboard=True,
 )
 
 
+def get_mode_inline_keyboard(current_key: str) -> InlineKeyboardMarkup:
+    """Инлайн-меню выбора режима работы."""
+    buttons = []
+    for key, info in MODES.items():
+        prefix = "✅ " if key == current_key else ""
+        buttons.append(
+            [InlineKeyboardButton(text=f"{prefix}{info['title']}", callback_data=f"mode:{key}")]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def get_answer_actions_keyboard() -> InlineKeyboardMarkup:
+    """Инлайн-кнопки быстрых действий под каждым ответом бота."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💡 Объясни проще", callback_data="act:simpler"),
+                InlineKeyboardButton(text="🎯 Похожая задача", callback_data="act:similar"),
+            ],
+            [
+                InlineKeyboardButton(text="✅ Проверить себя (мини-тест)", callback_data="act:quiz"),
+            ],
+        ]
+    )
+
+
 def load_users() -> set:
-    """Загружает список всех ID пользователей из файла."""
     if os.path.exists(USERS_FILE):
         try:
             with open(USERS_FILE, "r", encoding="utf-8") as f:
@@ -108,7 +159,6 @@ def load_users() -> set:
 
 
 def save_users(users: set):
-    """Сохраняет список ID пользователей в файл."""
     try:
         with open(USERS_FILE, "w", encoding="utf-8") as f:
             json.dump(list(users), f)
@@ -117,7 +167,6 @@ def save_users(users: set):
 
 
 def register_user(user_id: int):
-    """Добавляет нового пользователя в базу, если его там еще нет."""
     users = load_users()
     if user_id not in users:
         users.add(user_id)
@@ -136,34 +185,76 @@ def get_user_chat(user_id: int):
 
 
 def build_prompt_with_mode(user_id: int, text: str) -> str:
-    current_mode = user_modes.get(user_id, DEFAULT_MODE)
-    mode_instruction = MODES[current_mode]
+    mode_key = user_modes.get(user_id, DEFAULT_MODE)
+    mode_instruction = MODES[mode_key]["prompt"]
     return f"[{mode_instruction}]\n\nЗапрос ученика: {text}"
 
 
-async def send_smart_message(message: Message, status_msg: Message, text: str):
-    """Отправляет ответ с HTML-разметкой, а при ошибке тегов откатывается на обычный текст."""
+async def keep_typing(chat_id: int, stop_event: asyncio.Event):
+    """Поддерживает статус 'печатает...' в шапке чата, пока нейросеть готовит ответ."""
+    while not stop_event.is_set():
+        with suppress(Exception):
+            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def generate_with_typing(chat_id: int, chat, content):
+    """Выполняет запрос к Gemini с индикатором 'печатает...'."""
+    stop_event = asyncio.Event()
+    typing_task = asyncio.create_task(keep_typing(chat_id, stop_event))
+    try:
+        response = await asyncio.to_thread(chat.send_message, content)
+        return response.text or "Не удалось сформировать ответ."
+    finally:
+        stop_event.set()
+        await typing_task
+
+
+async def send_formatted_answer(chat_id: int, text: str, with_actions: bool = True):
+    """Отправляет красиво оформленный ответ с инлайн-кнопками."""
+    markup = get_answer_actions_keyboard() if with_actions else None
+
     if len(text) <= 4000:
         try:
-            await status_msg.edit_text(text, parse_mode=ParseMode.HTML)
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=markup,
+            )
         except Exception:
-            await status_msg.edit_text(html.unescape(text), parse_mode=None)
+            await bot.send_message(
+                chat_id=chat_id,
+                text=html.unescape(text),
+                parse_mode=None,
+                reply_markup=markup,
+            )
     else:
-        await status_msg.delete()
-        for i in range(0, len(text), 4000):
-            chunk = text[i : i + 4000]
+        chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)]
+        for idx, chunk in enumerate(chunks):
+            is_last = idx == len(chunks) - 1
+            current_markup = markup if is_last else None
             try:
-                await message.answer(
-                    chunk, parse_mode=ParseMode.HTML, reply_markup=main_keyboard
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=chunk,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=current_markup,
                 )
             except Exception:
-                await message.answer(
-                    html.unescape(chunk), parse_mode=None, reply_markup=main_keyboard
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=html.unescape(chunk),
+                    parse_mode=None,
+                    reply_markup=current_markup,
                 )
 
 
 async def notify_all_on_update():
-    """Рассылает всем пользователям сообщение об обновлении, если BOT_VERSION изменилась."""
+    """Рассылает всем пользователям сообщение об обновлении при смене BOT_VERSION."""
     saved_version = ""
     if os.path.exists(VERSION_FILE):
         with open(VERSION_FILE, "r", encoding="utf-8") as f:
@@ -178,9 +269,9 @@ async def notify_all_on_update():
         save_users(users)
 
     text = (
-        f"🚀 <b>Бот обновился до версии {BOT_VERSION}!</b>\n\n"
-        f"<b>Что нового:</b>\n{CHANGELOG}\n\n"
-        "<i>Если кнопки внизу не обновились, нажми /start</i>"
+        f"✨ <b>Бот обновился до версии {BOT_VERSION}!</b>\n\n"
+        f"<blockquote><b>Что нового:</b>\n{CHANGELOG}</blockquote>\n\n"
+        "<i>Нажми /start, чтобы обновить панель управления внизу.</i>"
     )
 
     active_users = set()
@@ -188,7 +279,7 @@ async def notify_all_on_update():
         try:
             await bot.send_message(chat_id=uid, text=text, reply_markup=main_keyboard)
             active_users.add(uid)
-            await asyncio.sleep(0.05)  # Защита от лимитов Telegram при массовой рассылке
+            await asyncio.sleep(0.05)
         except Exception as e:
             logging.warning(f"Не удалось отправить пользователю {uid}: {e}")
 
@@ -197,65 +288,142 @@ async def notify_all_on_update():
         f.write(BOT_VERSION)
 
 
+# --- ОБРАБОТЧИКИ КОМАНД И МЕНЮ ---
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     user_id = message.from_user.id
     register_user(user_id)
     user_chats.pop(user_id, None)
-    user_modes[user_id] = DEFAULT_MODE
-    await message.answer(
-        f"Привет! Я твой ИИ-помощник по всем школьным предметам (версия <b>{BOT_VERSION}</b>).\n\n"
-        "• <b>Фото и скриншоты:</b> кидай задачи и примеры из учебника или тетради.\n"
-        "• <b>PDF и файлы:</b> отправляй параграфы, конспекты и варианты тестов.\n"
-        "• <b>Голосовые:</b> можешь просто надиктовать вопрос в микрофон.\n"
-        "• <b>Режимы внизу:</b> переключай формат ответов под свою задачу или запускай мини-тест.",
-        reply_markup=main_keyboard,
+    current_key = user_modes.setdefault(user_id, DEFAULT_MODE)
+    mode_title = MODES[current_key]["title"]
+
+    welcome_text = (
+        f"👋 <b>Привет! Я твой ИИ-репетитор 24/7</b> <i>(v{BOT_VERSION})</i>\n\n"
+        "Помогу разобраться с любой темой и домашкой по всем предметам 8 класса.\n\n"
+        "<b>Что можно отправлять:</b>\n"
+        "📸 <b>Фото и скриншоты</b> — задачи из учебника или фото тетради\n"
+        "📄 <b>PDF и документы</b> — параграфы, конспекты и варианты тестов\n"
+        "🎙 <b>Голосовые</b> — просто надиктуй вопрос в микрофон\n"
+        "💬 <b>Текст</b> — условие примера, правило или код\n\n"
+        f"<blockquote>Активный режим: <b>{mode_title}</b></blockquote>"
     )
+    await message.answer(welcome_text, reply_markup=main_keyboard)
 
 
 @dp.message(Command("updates"))
 async def cmd_updates(message: Message):
     register_user(message.from_user.id)
     await message.answer(
-        f"🆕 <b>Обновление {BOT_VERSION} — что нового:</b>\n\n{CHANGELOG}",
+        f"🆕 <b>Обновление {BOT_VERSION}</b>\n\n<blockquote>{CHANGELOG}</blockquote>",
         reply_markup=main_keyboard,
     )
 
 
 @dp.message(Command("users"))
 async def cmd_users(message: Message):
-    """Показывает админу количество сохраненных пользователей."""
     if ADMIN_ID and str(message.from_user.id) == str(ADMIN_ID):
         users = load_users()
-        await message.answer(f"👥 Всего пользователей в базе: <b>{len(users)}</b>")
+        await message.answer(f"👥 Пользователей в базе: <b>{len(users)}</b>")
 
 
 @dp.message(Command("clear"))
-@dp.message(F.text == "🔄 Новая тема / Очистить память")
+@dp.message(F.text == "🔄 Новая тема")
 async def cmd_clear(message: Message):
     register_user(message.from_user.id)
     user_chats.pop(message.from_user.id, None)
     await message.answer(
-        "Память диалога очищена. Готов к новой задаче или предмету!",
+        "🧹 <b>Контекст очищен.</b> Можем переходить к новому предмету или задаче!",
         reply_markup=main_keyboard,
     )
 
 
-@dp.message(F.text.in_(MODES.keys()))
-async def switch_mode(message: Message):
-    register_user(message.from_user.id)
-    selected_mode = message.text
-    user_modes[message.from_user.id] = selected_mode
+@dp.message(F.text == "🎛 Режим работы")
+async def open_modes_menu(message: Message):
+    user_id = message.from_user.id
+    register_user(user_id)
+    current_key = user_modes.get(user_id, DEFAULT_MODE)
+
+    modes_description = "\n".join(
+        [f"• <b>{v['title']}</b> — <i>{v['desc']}</i>" for v in MODES.values()]
+    )
     await message.answer(
-        f"Включен режим: <b>{selected_mode}</b>",
-        reply_markup=main_keyboard,
+        f"🎛 <b>Выбери режим работы бота:</b>\n\n{modes_description}",
+        reply_markup=get_mode_inline_keyboard(current_key),
     )
+
+
+# --- ОБРАБОТЧИКИ ИНЛАЙН-КНОПОК ---
+
+
+@dp.callback_query(F.data.startswith("mode:"))
+async def callback_switch_mode(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    mode_key = callback.data.split(":", 1)[1]
+
+    if mode_key not in MODES:
+        await callback.answer("Неизвестный режим")
+        return
+
+    user_modes[user_id] = mode_key
+    mode_info = MODES[mode_key]
+
+    with suppress(Exception):
+        await callback.message.edit_text(
+            f"✅ <b>Режим переключён!</b>\n\n"
+            f"<blockquote><b>{mode_info['title']}</b>\n<i>{mode_info['desc']}</i></blockquote>",
+            reply_markup=get_mode_inline_keyboard(mode_key),
+        )
+    await callback.answer(f"Выбрано: {mode_info['title']}")
+
+
+@dp.callback_query(F.data.startswith("act:"))
+async def callback_quick_action(callback: CallbackQuery):
+    user_id = callback.from_user.id
+    register_user(user_id)
+    action = callback.data.split(":", 1)[1]
+
+    action_prompts = {
+        "simpler": (
+            "Объясни свой предыдущий ответ ещё проще — как для друга, на пальцах и с коротким примером из жизни, "
+            "без сложных терминов."
+        ),
+        "similar": (
+            "Придумай одну похожую задачу по этой же теме с другими числами/условием и сразу разбери её "
+            "по шагам, выделив ответ в <blockquote>."
+        ),
+        "quiz": (
+            "Составь небольшой тест из 3 вопросов по теме нашего разговора для самопроверки. "
+            "Правильные ответы спрячь в самом конце под спойлер <tg-spoiler>...</tg-spoiler>."
+        ),
+    }
+
+    prompt_text = action_prompts.get(action)
+    if not prompt_text:
+        await callback.answer()
+        return
+
+    await callback.answer("Готовлю ответ...")
+
+    try:
+        chat = get_user_chat(user_id)
+        answer_text = await generate_with_typing(callback.message.chat.id, chat, prompt_text)
+        await send_formatted_answer(callback.message.chat.id, answer_text, with_actions=True)
+    except Exception as e:
+        logging.error(f"Ошибка в быстром действии {action}: {e}")
+        await callback.message.answer(
+            "Не получилось выполнить действие. Попробуй нажать «🔄 Новая тема» и повторить."
+        )
+
+
+# --- ОБРАБОТЧИКИ КОНТЕНТА (ФОТО, PDF, ГОЛОС, ТЕКСТ) ---
 
 
 @dp.message(F.photo)
 async def handle_photo(message: Message):
-    register_user(message.from_user.id)
-    status_msg = await message.answer("Смотрю на фото и разбираю задание...")
+    user_id = message.from_user.id
+    register_user(user_id)
 
     try:
         photo = message.photo[-1]
@@ -264,24 +432,23 @@ async def handle_photo(message: Message):
         image = Image.open(io.BytesIO(photo_bytes.read()))
 
         raw_caption = message.caption or "Разбери задание на этом фото."
-        prompt = build_prompt_with_mode(message.from_user.id, raw_caption)
-        chat = get_user_chat(message.from_user.id)
+        prompt = build_prompt_with_mode(user_id, raw_caption)
+        chat = get_user_chat(user_id)
 
-        response = await asyncio.to_thread(chat.send_message, [image, prompt])
-        answer_text = response.text or "Не удалось разобрать задание на фото."
-
-        await send_smart_message(message, status_msg, answer_text)
+        answer_text = await generate_with_typing(message.chat.id, chat, [image, prompt])
+        await send_formatted_answer(message.chat.id, answer_text)
 
     except Exception as e:
         logging.error(f"Ошибка при обработке фото: {e}")
-        await status_msg.edit_text(
-            "Не получилось обработать фото. Попробуй сделать снимок четче или нажать «Новая тема»."
+        await message.answer(
+            "⚠️ Не получилось разобрать фото. Попробуй сделать снимок чётче или нажать «🔄 Новая тема»."
         )
 
 
 @dp.message(F.document)
 async def handle_document(message: Message):
-    register_user(message.from_user.id)
+    user_id = message.from_user.id
+    register_user(user_id)
     doc = message.document
     mime_type = doc.mime_type or ""
 
@@ -291,34 +458,30 @@ async def handle_document(message: Message):
         )
         return
 
-    status_msg = await message.answer("Изучаю файл...")
-
     try:
         file_info = await bot.get_file(doc.file_id)
         downloaded = await bot.download_file(file_info.file_path)
         file_bytes = downloaded.read()
 
         file_part = types.Part.from_bytes(data=file_bytes, mime_type=mime_type)
-        raw_caption = message.caption or "Изучи этот документ и помоги разобраться с заданиями в нем."
-        prompt = build_prompt_with_mode(message.from_user.id, raw_caption)
+        raw_caption = message.caption or "Изучи этот документ и помоги разобраться с заданиями в нём."
+        prompt = build_prompt_with_mode(user_id, raw_caption)
 
-        chat = get_user_chat(message.from_user.id)
-        response = await asyncio.to_thread(chat.send_message, [file_part, prompt])
-        answer_text = response.text or "Не удалось прочитать содержимое файла."
-
-        await send_smart_message(message, status_msg, answer_text)
+        chat = get_user_chat(user_id)
+        answer_text = await generate_with_typing(message.chat.id, chat, [file_part, prompt])
+        await send_formatted_answer(message.chat.id, answer_text)
 
     except Exception as e:
         logging.error(f"Ошибка при обработке документа: {e}")
-        await status_msg.edit_text(
-            "Не удалось обработать документ. Возможно, файл слишком большой или поврежден."
+        await message.answer(
+            "⚠️ Не удалось обработать документ. Возможно, файл слишком большой или повреждён."
         )
 
 
 @dp.message(F.voice)
 async def handle_voice(message: Message):
-    register_user(message.from_user.id)
-    status_msg = await message.answer("Слушаю голосовое сообщение...")
+    user_id = message.from_user.id
+    register_user(user_id)
 
     try:
         file_info = await bot.get_file(message.voice.file_id)
@@ -327,41 +490,37 @@ async def handle_voice(message: Message):
 
         audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg")
         prompt = build_prompt_with_mode(
-            message.from_user.id,
+            user_id,
             "Прослушай голосовое сообщение ученика и ответь на его вопрос или помоги с задачей.",
         )
 
-        chat = get_user_chat(message.from_user.id)
-        response = await asyncio.to_thread(chat.send_message, [audio_part, prompt])
-        answer_text = response.text or "Не удалось разобрать голосовое сообщение."
-
-        await send_smart_message(message, status_msg, answer_text)
+        chat = get_user_chat(user_id)
+        answer_text = await generate_with_typing(message.chat.id, chat, [audio_part, prompt])
+        await send_formatted_answer(message.chat.id, answer_text)
 
     except Exception as e:
         logging.error(f"Ошибка при обработке голосового: {e}")
-        await status_msg.edit_text(
-            "Не получилось распознать голосовое сообщение. Попробуй записать еще раз или написать текстом."
+        await message.answer(
+            "⚠️ Не получилось распознать голосовое сообщение. Попробуй записать ещё раз или написать текстом."
         )
 
 
 @dp.message(F.text)
 async def handle_text(message: Message):
-    register_user(message.from_user.id)
-    status_msg = await message.answer("Думаю...")
+    user_id = message.from_user.id
+    register_user(user_id)
 
     try:
-        prompt = build_prompt_with_mode(message.from_user.id, message.text)
-        chat = get_user_chat(message.from_user.id)
+        prompt = build_prompt_with_mode(user_id, message.text)
+        chat = get_user_chat(user_id)
 
-        response = await asyncio.to_thread(chat.send_message, prompt)
-        answer_text = response.text or "Не удалось сформировать ответ."
-
-        await send_smart_message(message, status_msg, answer_text)
+        answer_text = await generate_with_typing(message.chat.id, chat, prompt)
+        await send_formatted_answer(message.chat.id, answer_text)
 
     except Exception as e:
         logging.error(f"Ошибка при обработке текста: {e}")
-        await status_msg.edit_text(
-            "Произошла ошибка. Попробуй нажать «Новая тема / Очистить память» и повторить запрос."
+        await message.answer(
+            "⚠️ Произошла ошибка. Попробуй нажать «🔄 Новая тема» и повторить запрос."
         )
 
 
