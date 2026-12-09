@@ -1,4 +1,5 @@
 import os
+import json
 import asyncio
 import html
 import io
@@ -12,10 +13,17 @@ from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton
 from google import genai
 from google.genai import types
 
-# Ключи и ID админа из переменных окружения BotHost
+# Ключи из переменных окружения BotHost
 TELEGRAM_TOKEN = os.getenv("BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-ADMIN_ID = os.getenv("ADMIN_ID")  # Твой Telegram ID, чтобы бот знал, кому писать об обновлениях
+ADMIN_ID = os.getenv("ADMIN_ID")
+
+# Папка на BotHost, которая сохраняется между перезапусками
+DATA_DIR = os.getenv("DATA_DIR", "/app/data")
+os.makedirs(DATA_DIR, exist_ok=True)
+
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
+VERSION_FILE = os.path.join(DATA_DIR, "last_version.txt")
 
 # --- БЛОК ОБНОВЛЕНИЙ (меняй версию и список при каждом апдейте) ---
 BOT_VERSION = "2.0"
@@ -25,7 +33,6 @@ CHANGELOG = (
     "• <b>Режимы в меню:</b> «Подробный разбор», «Только ответ», «Проверь решение» и «Мини-тест».\n"
     "• <b>Красивое оформление:</b> формулы и термины выделяются жирным шрифтом и блоками кода."
 )
-VERSION_FILE = "last_version.txt"
 # ------------------------------------------------------------------
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -89,6 +96,34 @@ main_keyboard = ReplyKeyboardMarkup(
 )
 
 
+def load_users() -> set:
+    """Загружает список всех ID пользователей из файла."""
+    if os.path.exists(USERS_FILE):
+        try:
+            with open(USERS_FILE, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+        except Exception as e:
+            logging.error(f"Ошибка чтения users.json: {e}")
+    return set()
+
+
+def save_users(users: set):
+    """Сохраняет список ID пользователей в файл."""
+    try:
+        with open(USERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(list(users), f)
+    except Exception as e:
+        logging.error(f"Ошибка сохранения users.json: {e}")
+
+
+def register_user(user_id: int):
+    """Добавляет нового пользователя в базу, если его там еще нет."""
+    users = load_users()
+    if user_id not in users:
+        users.add(user_id)
+        save_users(users)
+
+
 def get_user_chat(user_id: int):
     if user_id not in user_chats:
         user_chats[user_id] = client.chats.create(
@@ -127,35 +162,45 @@ async def send_smart_message(message: Message, status_msg: Message, text: str):
                 )
 
 
-async def notify_on_update():
-    """Проверяет версию при старте и отправляет список изменений, если версия обновилась."""
-    if not ADMIN_ID:
-        return
-
+async def notify_all_on_update():
+    """Рассылает всем пользователям сообщение об обновлении, если BOT_VERSION изменилась."""
     saved_version = ""
     if os.path.exists(VERSION_FILE):
         with open(VERSION_FILE, "r", encoding="utf-8") as f:
             saved_version = f.read().strip()
 
-    if saved_version != BOT_VERSION:
+    if saved_version == BOT_VERSION:
+        return
+
+    users = load_users()
+    if ADMIN_ID:
+        users.add(int(ADMIN_ID))
+        save_users(users)
+
+    text = (
+        f"🚀 <b>Бот обновился до версии {BOT_VERSION}!</b>\n\n"
+        f"<b>Что нового:</b>\n{CHANGELOG}\n\n"
+        "<i>Если кнопки внизу не обновились, нажми /start</i>"
+    )
+
+    active_users = set()
+    for uid in users:
         try:
-            await bot.send_message(
-                chat_id=int(ADMIN_ID),
-                text=(
-                    f"🚀 <b>Бот успешно обновлен до версии {BOT_VERSION}!</b>\n\n"
-                    f"<b>Что нового:</b>\n{CHANGELOG}"
-                ),
-                reply_markup=main_keyboard,
-            )
-            with open(VERSION_FILE, "w", encoding="utf-8") as f:
-                f.write(BOT_VERSION)
+            await bot.send_message(chat_id=uid, text=text, reply_markup=main_keyboard)
+            active_users.add(uid)
+            await asyncio.sleep(0.05)  # Защита от лимитов Telegram при массовой рассылке
         except Exception as e:
-            logging.error(f"Не удалось отправить уведомление об обновлении: {e}")
+            logging.warning(f"Не удалось отправить пользователю {uid}: {e}")
+
+    save_users(active_users)
+    with open(VERSION_FILE, "w", encoding="utf-8") as f:
+        f.write(BOT_VERSION)
 
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     user_id = message.from_user.id
+    register_user(user_id)
     user_chats.pop(user_id, None)
     user_modes[user_id] = DEFAULT_MODE
     await message.answer(
@@ -170,15 +215,25 @@ async def cmd_start(message: Message):
 
 @dp.message(Command("updates"))
 async def cmd_updates(message: Message):
+    register_user(message.from_user.id)
     await message.answer(
         f"🆕 <b>Обновление {BOT_VERSION} — что нового:</b>\n\n{CHANGELOG}",
         reply_markup=main_keyboard,
     )
 
 
+@dp.message(Command("users"))
+async def cmd_users(message: Message):
+    """Показывает админу количество сохраненных пользователей."""
+    if ADMIN_ID and str(message.from_user.id) == str(ADMIN_ID):
+        users = load_users()
+        await message.answer(f"👥 Всего пользователей в базе: <b>{len(users)}</b>")
+
+
 @dp.message(Command("clear"))
 @dp.message(F.text == "🔄 Новая тема / Очистить память")
 async def cmd_clear(message: Message):
+    register_user(message.from_user.id)
     user_chats.pop(message.from_user.id, None)
     await message.answer(
         "Память диалога очищена. Готов к новой задаче или предмету!",
@@ -188,6 +243,7 @@ async def cmd_clear(message: Message):
 
 @dp.message(F.text.in_(MODES.keys()))
 async def switch_mode(message: Message):
+    register_user(message.from_user.id)
     selected_mode = message.text
     user_modes[message.from_user.id] = selected_mode
     await message.answer(
@@ -198,6 +254,7 @@ async def switch_mode(message: Message):
 
 @dp.message(F.photo)
 async def handle_photo(message: Message):
+    register_user(message.from_user.id)
     status_msg = await message.answer("Смотрю на фото и разбираю задание...")
 
     try:
@@ -224,6 +281,7 @@ async def handle_photo(message: Message):
 
 @dp.message(F.document)
 async def handle_document(message: Message):
+    register_user(message.from_user.id)
     doc = message.document
     mime_type = doc.mime_type or ""
 
@@ -259,6 +317,7 @@ async def handle_document(message: Message):
 
 @dp.message(F.voice)
 async def handle_voice(message: Message):
+    register_user(message.from_user.id)
     status_msg = await message.answer("Слушаю голосовое сообщение...")
 
     try:
@@ -287,6 +346,7 @@ async def handle_voice(message: Message):
 
 @dp.message(F.text)
 async def handle_text(message: Message):
+    register_user(message.from_user.id)
     status_msg = await message.answer("Думаю...")
 
     try:
@@ -307,7 +367,7 @@ async def handle_text(message: Message):
 
 async def main():
     logging.basicConfig(level=logging.INFO)
-    await notify_on_update()
+    await notify_all_on_update()
     await dp.start_polling(bot)
 
 
